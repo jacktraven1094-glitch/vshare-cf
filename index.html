@@ -1,0 +1,553 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Video Share</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<meta name="theme-color" content="#1d5fd1">
+<style>
+:root{--bg:#f5f5f7;--card:#fff;--text:#17171a;--mute:#666a73;--line:#ddd;--acc:#1d5fd1}
+@media (prefers-color-scheme:dark){:root{--bg:#111214;--card:#1c1d21;--text:#eee;--mute:#a0a4ad;--line:#33353b;--acc:#4d8dff}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px system-ui,sans-serif}
+main{max-width:640px;margin:auto;padding:16px}
+h1{font-size:22px;margin:4px 0 12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}
+button,.btn{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:8px;padding:10px 14px;cursor:pointer;display:inline-block}
+.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+input[type=text],select{font:inherit;width:100%;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text)}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;align-items:center}
+.mute{color:var(--mute);font-size:14px;overflow-wrap:anywhere}
+.code{font:600 17px ui-monospace,monospace;letter-spacing:1px}
+progress{width:100%;height:14px;margin-top:8px}
+.person{border-top:1px solid var(--line);margin-top:10px;padding-top:8px}
+.person button{padding:6px 10px;font-size:14px}
+.rec{border-top:1px solid var(--line);margin-top:8px;padding-top:8px}
+.rec strong{color:var(--text)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>Video Share <span class="mute">v6</span></h1>
+<div class="row" style="margin-bottom:12px"><button class="primary" id="install" hidden>Install app</button></div>
+
+<section id="home">
+  <div class="card">
+    <button class="primary" id="goShare">Share videos (this device)</button>
+    <p class="mute">Use this on the tablet that holds the videos.</p>
+  </div>
+  <div class="card">
+    <input type="text" id="codeIn" placeholder="Enter code or paste the link" autocapitalize="characters" autocomplete="off">
+    <div class="row"><button id="goGet">Get video</button></div>
+  </div>
+</section>
+
+<section id="share" hidden>
+  <div class="card">
+    <div id="status">Connecting…</div>
+    <div class="row"><button id="newStation" hidden>Get a new tablet code</button></div>
+    <p class="mute">Keep this page open, the screen on and the tablet charging. Downloads stop if this page is closed.</p>
+    <label class="btn primary">Add videos<input type="file" id="files" multiple accept="video/*,audio/*,image/*" hidden></label>
+    <div class="row">
+      <label for="days">New links last</label>
+      <select id="days" style="width:auto"><option value="7">7 days</option><option value="30" selected>30 days</option><option value="0">No expiry</option></select>
+    </div>
+  </div>
+  <div id="list"></div>
+  <div class="card" id="masterCard" hidden>
+    <strong>All videos (keep this one private)</strong>
+    <div class="code" id="masterCode"></div>
+    <div class="row"><button id="masterShare">Share link</button><button id="masterNew">New code</button></div>
+  </div>
+  <div class="card" id="logCard" hidden><strong>Share details</strong><div id="log" class="mute"></div><div class="row"><button id="logClear">Clear details</button></div></div>
+</section>
+
+<section id="get" hidden>
+  <div class="card"><div id="getStatus">Connecting…</div><div class="row"><button id="retry" hidden>Try again</button></div></div>
+  <div id="getList"></div>
+</section>
+</main>
+
+<script>
+/* Our own connection layer: introductions go through this site, files go directly between devices. */
+(()=>{
+const ICE={iceServers:[{urls:["stun:stun.cloudflare.com:3478","stun:stun.l.google.com:19302"]}]};
+const rid=()=>Array.from(crypto.getRandomValues(new Uint8Array(12)),b=>b.toString(16).padStart(2,"0")).join("");
+class Emitter{
+  constructor(){this.h={}}
+  on(n,f){(this.h[n]=this.h[n]||[]).push(f);return this}
+  emit(n,a){(this.h[n]||[]).slice().forEach(f=>f(a))}
+}
+class Conn extends Emitter{
+  constructor(peer,other,cid,label){
+    super();Object.assign(this,{peer,other,cid,label,open:false,closed:false,pending:[],out:[],described:false});
+    const pc=this.peerConnection=new RTCPeerConnection(ICE);
+    pc.onicecandidate=e=>{if(!e.candidate)return;const c=e.candidate.toJSON();if(this.described)this.signal("ice",c);else this.out.push(c)};
+    pc.onconnectionstatechange=()=>{if(pc.connectionState==="failed")this.close()};
+    peer._conns.set(cid,this);
+  }
+  signal(type,data){this.peer._send({to:this.other,cid:this.cid,type,data,label:this.label})}
+  async describe(type){
+    await this.peerConnection.setLocalDescription();
+    this.signal(type,this.peerConnection.localDescription.toJSON());
+    this.described=true;for(const c of this.out.splice(0))this.signal("ice",c);
+  }
+  wire(dc){this.dataChannel=dc;dc.binaryType="arraybuffer";dc.onopen=()=>{this.open=true;this.emit("open")};dc.onmessage=e=>this.emit("data",e.data);dc.onclose=()=>this.close()}
+  send(d){this.dataChannel.send(d)}
+  close(){if(this.closed)return;this.closed=true;this.open=false;this.peer._conns.delete(this.cid);this.peerConnection.close();this.emit("close")}
+  async remote(desc){await this.peerConnection.setRemoteDescription(desc);for(const c of this.pending.splice(0))await this.peerConnection.addIceCandidate(c).catch(()=>{})}
+  ice(c){if(this.peerConnection.remoteDescription)this.peerConnection.addIceCandidate(c).catch(()=>{});else this.pending.push(c)}
+}
+window.Peer=class extends Emitter{
+  constructor(id,opts={}){
+    super();Object.assign(this,{id:id||"c-"+rid(),token:opts.token||rid(),open:false,disconnected:false,destroyed:false,_conns:new Map()});
+    this._start();
+  }
+  _start(){
+    const ws=this.ws=new WebSocket(location.origin.replace(/^http/,"ws")+"/ws?id="+encodeURIComponent(this.id)+"&token="+encodeURIComponent(this.token));
+    let pong=Date.now();
+    ws.onmessage=e=>{if(ws!==this.ws)return;if(e.data==="pong"){pong=Date.now();return}this._handle(JSON.parse(e.data))};
+    ws.onclose=()=>{if(ws===this.ws)this._lost()};
+    this.beat=setInterval(()=>{if(ws.readyState!==1)return;if(Date.now()-pong>45000){this._lost();ws.close()}else ws.send("ping")},15000);
+  }
+  _lost(){
+    const never=!this.open;this._stop();
+    if(never)this.emit("error",{type:"network"});
+    if(!this.destroyed)this.emit("disconnected");
+  }
+  _stop(){clearInterval(this.beat);const ws=this.ws;this.ws=null;this.open=false;this.disconnected=true;if(ws&&ws.readyState<2)ws.close()}
+  _send(o){if(this.ws&&this.ws.readyState===1)this.ws.send(JSON.stringify(o))}
+  async _handle(m){
+    if(m.type==="open"){this.open=true;this.emit("open");return}
+    if(m.type==="taken"){this._stop();this.emit("error",{type:"unavailable-id"});return}
+    let c=this._conns.get(m.cid);
+    if(m.type==="peer-unavailable"){if(c&&!c.open){c.close();this.emit("error",{type:"peer-unavailable"})}return}
+    try{
+      if(m.type==="offer"){
+        c=new Conn(this,m.from,m.cid,m.label);
+        c.peerConnection.ondatachannel=e=>c.wire(e.channel);
+        this.emit("connection",c);
+        await c.remote(m.data);await c.describe("answer");
+      }else if(c&&m.type==="answer")await c.remote(m.data);
+      else if(c&&m.type==="ice")c.ice(m.data);
+    }catch(e){if(c)c.close()}
+  }
+  connect(other,opts={}){
+    const c=new Conn(this,other,rid(),opts.label);
+    c.wire(c.peerConnection.createDataChannel("d"));
+    c.describe("offer").catch(()=>c.close());
+    return c;
+  }
+  disconnect(){if(this.disconnected)return;this._stop();this.emit("disconnected")}
+  reconnect(){if(!this.disconnected||this.destroyed)return;this.disconnected=false;this._start()}
+  destroy(){if(this.destroyed)return;this.destroyed=true;for(const c of [...this._conns.values()])c.close();this._stop()}
+};
+})();
+</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const PREFIX="vshare6-", CHUNK=64*1024, MAXCHUNK=256*1024, READ=4*1024*1024, BUFFER=4*1024*1024, WINDOW=16*1024*1024, BLOCK=2*1024*1024;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const ABC="ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const rand=n=>Array.from(crypto.getRandomValues(new Uint8Array(n)),b=>ABC[b%32]).join("");
+const load=()=>{try{return JSON.parse(localStorage.getItem("vshare5"))||{}}catch(e){return{}}};
+const store=load();
+store.station=store.station||rand(8);
+store.master=store.master||rand(8);
+store.videos=store.videos||{};
+store.history=store.history||[];
+for(const r of store.history)if(r.status==="sending")r.status="stopped";
+for(const v of Object.values(store.videos)){v.people=v.people||[];for(const p of v.people)if(p.status==="sending")p.status="stopped"}
+store.token=store.token||rand(16); // lets this tablet take back its own address at once
+const save=()=>{try{localStorage.setItem("vshare5",JSON.stringify(store))}catch(e){}};
+save();
+const size=b=>b>=1e9?(b/1e9).toFixed(2)+" GB":(b/1e6).toFixed(1)+" MB";
+function el(tag,props,...kids){const e=Object.assign(document.createElement(tag),props);e.append(...kids);return e}
+function show(id){for(const s of ["home","share","get"])$(s).hidden=s!==id}
+const linkFor=code=>location.origin+location.pathname+"#"+store.station+"-"+code;
+
+/* ---------- Sender ---------- */
+const files=new Map(); // key -> File (kept only while the page is open)
+let host, wake;
+
+async function keepAwake(){try{wake=await navigator.wakeLock.request("screen")}catch(e){}}
+
+function startHost(){
+  show("share"); render(); keepAwake(); setInterval(check,30000);
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden){keepAwake();refreshHost()}});
+  addEventListener("online",refreshHost);
+  connectHost();
+}
+function status0(t){$("status").textContent=t}
+function connectHost(){
+  status0("🟠 Connecting…");
+  const me=host=new Peer(PREFIX+store.station,{token:store.token});
+  me.on("open",()=>{if(me===host){status0("🟡 Checking that other devices can reach you…");check()}});
+  me.on("disconnected",()=>{if(me===host){status0("🟠 Reconnecting…");setTimeout(reconnectHost,1000)}});
+  me.on("error",e=>{
+    if(me!==host)return;
+    if(e.type==="unavailable-id"){status0("🟠 Close other copies of this page. Retrying…");$("newStation").hidden=false;me.destroy();setTimeout(()=>{if(me===host)connectHost()},5000)}
+    else if(e.type!=="peer-unavailable")status0("🔴 Connection problem ("+e.type+"). Check internet.");
+  });
+  me.on("connection",c=>{if(c.label!=="check")serve(c)});
+}
+function reconnectHost(){if(host&&host.disconnected&&!host.destroyed)host.reconnect()}
+// Android can silently cut the connection in the background, so always open a fresh one.
+// Downloads already running are not affected.
+function refreshHost(){
+  if(!host||host.destroyed)return;
+  status0("🟠 Reconnecting…");
+  if(!host.disconnected)host.disconnect();
+  reconnectHost();
+}
+// Connect to our own code the same way a phone would. Green only if that works.
+let checking=false, fails=0, busy=0;
+function reach(){
+  return new Promise(done=>{
+    const p=new Peer();
+    const end=ok=>{clearTimeout(t);done(ok);setTimeout(()=>p.destroy(),200)};
+    const t=setTimeout(()=>end(false),10000);
+    p.on("open",()=>p.connect(PREFIX+store.station,{label:"check",serialization:"raw",reliable:true}).on("open",()=>end(true)));
+    p.on("error",()=>end(false));
+  });
+}
+async function check(){
+  if(checking||busy||document.hidden)return;
+  checking=true;
+  const ok=await reach();
+  checking=false;
+  if(ok){fails=0;$("newStation").hidden=true;status0("🟢 Online and checked at "+new Date().toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})+". Links work now.");return}
+  if(busy)return;
+  fails++;
+  status0("🔴 Other devices cannot reach you. Repairing… (try "+fails+")");
+  if(fails>=3){$("newStation").hidden=false;status0("🔴 Still not reachable. Check internet and VPN, or get a new tablet code.")}
+  if(host)host.destroy();
+  setTimeout(connectHost,3000);
+}
+
+const live=v=>v&&v.on&&(!v.expires||Date.now()<v.expires);
+function allowed(code){
+  if(code===store.master)return [...files.keys()].filter(k=>live(store.videos[k]));
+  return Object.keys(store.videos).filter(k=>{const v=store.videos[k];return live(v)&&(v.code===code||v.people.some(p=>p.code===code))});
+}
+const stamp=t=>new Date(t).toLocaleString([],{day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit"});
+const day=t=>new Date(t).toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"numeric"});
+const findPerson=(key,code)=>store.videos[key]&&store.videos[key].people.find(p=>p.code===code);
+const statusEls={}, recEls={};
+const word=r=>r.status==="done"?"✅ Downloaded":r.status==="sending"?"⬇️ Downloading "+r.pct+"%":"⚠️ Stopped at "+r.pct+"%";
+function recText(r){
+  const secs=Math.max(1,Math.round(r.ms/1000));
+  return [el("strong",{textContent:r.video+" → "+r.who}),
+    el("div",{textContent:word(r)}),
+    el("div",{textContent:[stamp(r.at),r.device,r.route].filter(Boolean).join(" · ")}),
+    el("div",{textContent:size(r.size)+(r.status==="done"?" · "+secs+" sec · "+(r.size/secs/1e6).toFixed(1)+" MB/s":"")})];
+}
+function renderLog(){
+  const box=$("log");box.textContent="";
+  for(const k of Object.keys(recEls))delete recEls[k];
+  for(const r of store.history)box.append(recEls[r.id]=el("div",{className:"rec"},...recText(r)));
+  $("logCard").hidden=!store.history.length;
+}
+function statusText(p){
+  const n=p.count>1?" · downloaded "+p.count+" times":"";
+  if(p.status==="sending")return "⬇️ Downloading "+(p.pct||0)+"%";
+  if(p.status==="done")return "✅ Downloaded · "+p.at+(p.device?" · "+p.device:"")+n;
+  if(p.status==="stopped")return "⚠️ Stopped at "+(p.pct||0)+"%"+n;
+  return "⏳ Not downloaded yet";
+}
+function update(job){
+  const r=job.rec, p=findPerson(job.key,job.code);
+  if(p){p.status=r.status;p.pct=r.pct;p.device=r.device;if(r.status==="done")p.at=stamp(Date.now());const e=statusEls[p.code];if(e)e.textContent=statusText(p)}
+  if(recEls[r.id])recEls[r.id].replaceChildren(...recText(r));
+}
+function record(job,m){
+  const id=String(m.dl||"").slice(0,20)||rand(10), v=store.videos[job.key], p=findPerson(job.key,job.code);
+  let r=store.history.find(x=>x.id===id&&x.key===job.key);
+  if(!r){
+    r={id,key:job.key,at:Date.now(),video:v.name,who:p?p.name:job.code===store.master?"All videos link":"Group link",size:files.get(job.key).size,pct:0,ms:0};
+    store.history.unshift(r);store.history.length=Math.min(store.history.length,300);
+  }
+  r.status="sending";r.device=String(m.device||r.device||"").slice(0,40);r.route=String(m.route||r.route||"").slice(0,20);
+  r.pct=Math.floor(job.sent/r.size*100)||0;
+  return r;
+}
+function end(job,status){
+  if(!job||job.finished)return;
+  job.finished=true;busy--;
+  const r=job.rec;r.status=status;r.ms+=Date.now()-job.started;
+  if(status==="done"){r.pct=100;const p=findPerson(job.key,job.code);if(p)p.count=(p.count||0)+1}
+  update(job);save();
+}
+
+function serve(conn){
+  let code=null, job=null;
+  const send=o=>conn.send(JSON.stringify(o));
+  conn.on("data",async raw=>{
+    let m;try{m=JSON.parse(raw)}catch(e){return}
+    if(m.t==="hello"){
+      const keys=allowed(m.code);
+      if(!keys.length){send({t:"no",why:"This link is wrong, expired or switched off."});setTimeout(()=>conn.close(),500);return}
+      code=m.code;
+      const items=keys.filter(k=>files.has(k)).map(k=>({id:k,name:store.videos[k].name,file:files.get(k).name,size:files.get(k).size}));
+      if(!items.length){send({t:"no",why:"The sender has not loaded this video yet. Try again later."});return}
+      send({t:"list",items});
+    } else if(m.t==="get"&&code){
+      const key=allowed(code).find(k=>k===m.id&&files.has(k));
+      if(!key){send({t:"no",why:"This video is no longer available."});return}
+      const offset=Math.max(0,Math.floor(Number(m.offset)||0));
+      if(job){job.stop=true;end(job,"stopped")}
+      job={key,code,sent:offset,acked:offset,stop:false,finished:false,started:Date.now()};
+      job.rec=record(job,m);busy++;renderLog();update(job);save();
+      const mine=job;
+      pump(conn,mine).catch(()=>{mine.stop=true;end(mine,"stopped")});
+    } else if(m.t==="ack"&&job&&!job.finished){
+      job.acked=m.n;
+      const total=files.get(job.key).size;
+      job.rec.pct=Math.floor(m.n/total*100);
+      if(m.n>=total)end(job,"done");else update(job);
+    }
+  });
+  conn.on("close",()=>{if(job){job.stop=true;end(job,"stopped")}});
+}
+async function pump(conn,job){
+  const file=files.get(job.key), dc=conn.dataChannel, pc=conn.peerConnection;
+  const max=pc&&pc.sctp&&pc.sctp.maxMessageSize;
+  const chunk=max?Math.min(max,MAXCHUNK):CHUNK;
+  const stopped=()=>job.stop||!conn.open;
+  while(job.sent<file.size&&!stopped()){
+    const block=await file.slice(job.sent,job.sent+READ).arrayBuffer();
+    for(let at=0;at<block.byteLength;at+=chunk){
+      while(!stopped()&&(dc.bufferedAmount>BUFFER||job.sent-job.acked>WINDOW))await sleep(5);
+      if(stopped())return;
+      if(!live(store.videos[job.key])||!allowed(job.code).includes(job.key)){conn.send(JSON.stringify({t:"no",why:"The sender switched this link off."}));end(job,"stopped");return}
+      const part=block.slice(at,at+chunk);
+      conn.send(part);
+      job.sent+=part.byteLength;
+    }
+  }
+}
+
+async function shareLink(name,code){
+  const text=name+"\nTap the link to download:\n"+linkFor(code);
+  if(navigator.share){try{await navigator.share({text});return}catch(e){if(e.name==="AbortError")return}}
+  copyLink(code);
+}
+async function copyLink(code){
+  const url=linkFor(code);
+  try{await navigator.clipboard.writeText(url);alert("Link copied.")}catch(e){prompt("Copy this:",url)}
+}
+
+/* ---------- People ---------- */
+async function addPerson(v){
+  let name="";
+  if(navigator.contacts&&navigator.contacts.select){
+    try{
+      const [c]=await navigator.contacts.select(["name"],{multiple:false});
+      if(!c)return;
+      name=(c.name&&c.name[0])||"";
+    }catch(e){}
+  }
+  if(!name)name=(prompt("Who is this link for?")||"").trim();
+  if(!name)return;
+  v.people.push({code:rand(8),name,status:"waiting",count:0});
+  save();render();
+}
+function peopleBox(v){
+  return el("div",{},...v.people.map(p=>{
+    const state=el("div",{className:"mute",textContent:statusText(p)});statusEls[p.code]=state;
+    return el("div",{className:"person"},
+      el("strong",{textContent:p.name}),state,
+      el("div",{className:"code",textContent:store.station+"-"+p.code}),
+      el("div",{className:"row"},
+        el("button",{textContent:"Share link",onclick:()=>shareLink(v.name,p.code)}),
+        el("button",{textContent:"Copy link",onclick:()=>copyLink(p.code)}),
+        el("button",{textContent:"Remove",onclick:()=>{if(confirm("Remove "+p.name+"? Their link will stop working.")){v.people=v.people.filter(x=>x!==p);save();render()}}})));
+  }));
+}
+
+function addFiles(list){
+  const days=Number($("days").value);
+  for(const f of list){
+    const key=f.name+"|"+f.size;
+    files.set(key,f);
+    if(!store.videos[key])store.videos[key]={people:[],name:f.name.replace(/\.[^.]+$/,""),code:rand(8),on:true,expires:days?Date.now()+days*864e5:0};
+  }
+  save();render();
+}
+
+function render(){
+  const box=$("list");box.textContent="";
+  for(const [key,v] of Object.entries(store.videos)){
+    const f=files.get(key), expired=v.expires&&Date.now()>=v.expires;
+    const name=el("input",{type:"text",value:v.name,ariaLabel:"Video name"});
+    name.oninput=()=>{v.name=name.value.trim()||key.split("|")[0];save()};
+    const state=!f?"⚠️ Select this file again with Add videos":expired?"Expired":!v.on?"Link switched off":"Ready";
+    const until=v.expires?"Expires "+day(v.expires):"No expiry";
+    const btn=(t,fn)=>el("button",{textContent:t,onclick:fn});
+    box.append(el("div",{className:"card"},
+      name,
+      el("div",{className:"mute",textContent:key.slice(0,key.lastIndexOf("|"))+" · "+size(Number(key.slice(key.lastIndexOf("|")+1)))}),
+      el("div",{className:"mute",textContent:state+" · "+until}),
+      el("div",{className:"code",textContent:store.station+"-"+v.code}),
+      el("div",{className:"row"},
+        el("button",{className:"primary",textContent:"Add person",onclick:()=>addPerson(v)}),
+        btn("Group link",()=>shareLink(v.name,v.code)),
+        btn(v.on?"Switch off":"Switch on",()=>{v.on=!v.on;save();render()}),
+        btn("Renew",()=>{const d=Number($("days").value);v.expires=d?Date.now()+d*864e5:0;save();render()}),
+        btn("Remove",()=>{if(confirm("Remove "+v.name+" from the list? The file stays on your tablet.")){delete store.videos[key];files.delete(key);save();render()}})
+      ),
+      peopleBox(v)));
+  }
+  $("masterCard").hidden=!Object.keys(store.videos).length;
+  $("masterCode").textContent=store.station+"-"+store.master;
+}
+renderLog();
+$("logClear").onclick=()=>{if(confirm("Clear all share details?")){store.history=store.history.filter(r=>r.status==="sending");save();renderLog()}};
+$("newStation").onclick=()=>{if(!confirm("Get a new code? Links already sent will stop working."))return;store.station=rand(8);store.token=rand(16);save();fails=0;$("newStation").hidden=true;render();if(host)host.destroy();connectHost()};
+$("files").onchange=e=>{addFiles(e.target.files);e.target.value=""};
+$("masterShare").onclick=()=>shareLink("All videos",store.master);
+$("masterNew").onclick=()=>{store.master=rand(8);save();render()};
+window.addEventListener("beforeunload",e=>{if(files.size)e.preventDefault()});
+
+/* ---------- Receiver ---------- */
+let peer, conn, station, code, dl=null, timer, retryTimer, tries=0, route="";
+
+function device(){
+  const u=navigator.userAgent;
+  const d=/iPhone/.test(u)?"iPhone":/iPad/.test(u)?"iPad":/Android/.test(u)?(/Mobile/.test(u)?"Android phone":"Android tablet"):/Windows/.test(u)?"Windows PC":/Mac/.test(u)?"Mac":"Computer";
+  const b=/SamsungBrowser/.test(u)?"Samsung Internet":/Edg/.test(u)?"Edge":/Firefox/.test(u)?"Firefox":/Chrome|CriOS/.test(u)?"Chrome":/Safari/.test(u)?"Safari":"";
+  return d+(b?", "+b:"");
+}
+function startGet(full){
+  const m=full.slice(full.lastIndexOf("#")+1).toUpperCase().replace(/[^A-Z0-9]/g,"");
+  if(m.length!==16){alert("The code should be 16 letters and numbers.");return}
+  station=m.slice(0,8);code=m.slice(8);
+  show("get");connectGet();
+}
+function status(t){$("getStatus").textContent=t}
+function lost(t){
+  clearTimeout(timer);clearTimeout(retryTimer);
+  const again=tries<20;
+  status(t+(again?" Retrying automatically…":" Tap Try again."));
+  $("retry").hidden=false;
+  if(again){tries++;retryTimer=setTimeout(connectGet,Math.min(1000*tries,5000))}
+}
+function connectGet(){
+  clearTimeout(timer);clearTimeout(retryTimer);
+  $("retry").hidden=true;status(dl&&!dl.done?"Reconnecting to the sender…":"Finding the sender…");
+  conn=null;
+  if(peer)peer.destroy();
+  const me=peer=new Peer();
+  timer=setTimeout(()=>{if(me===peer&&!(conn&&conn.open))lost("Could not connect.")},15000);
+  me.on("open",()=>{
+    if(me!==peer)return;
+    const c=conn=me.connect(PREFIX+station,{reliable:true,serialization:"raw"});
+    c.on("open",()=>{if(c!==conn)return;clearTimeout(timer);status("Connected. Getting the file list…");c.send(JSON.stringify({t:"hello",code}))});
+    c.on("data",d=>{if(c===conn)receive(d)});
+    c.on("close",()=>{if(c===conn&&!(dl&&dl.done))lost("Connection lost.")});
+  });
+  me.on("error",e=>{if(me===peer)lost(e.type==="peer-unavailable"?"The sender is not online yet (code "+station+").":"Connection problem.")});
+}
+async function findRoute(){
+  try{
+    const stats=await conn.peerConnection.getStats(), all=[...stats.values()];
+    const t=all.find(s=>s.type==="transport"&&s.selectedCandidatePairId);
+    const pair=t?stats.get(t.selectedCandidatePairId):all.find(s=>s.type==="candidate-pair"&&s.nominated&&s.state==="succeeded");
+    const a=stats.get(pair.localCandidateId), b=stats.get(pair.remoteCandidateId);
+    route=[a,b].some(c=>c.candidateType==="relay")?"Relay (slower)":"Direct";
+  }catch(e){route=""}
+}
+const clock=s=>s<60?Math.ceil(s)+" sec":Math.ceil(s/60)+" min";
+function progress(job){
+  const now=performance.now(), done=job.got>=job.item.size;
+  job.bar.value=job.got;
+  if(!done&&now-job.last<500)return;
+  const speed=(job.got-job.mark)/Math.max((now-job.last)/1000,.001);
+  job.speed=job.speed?job.speed*.6+speed*.4:speed;
+  job.last=now;job.mark=job.got;
+  job.info.textContent=size(job.got)+" of "+size(job.item.size)+(done?"":" · "+(job.speed/1e6).toFixed(1)+" MB/s · "+clock((job.item.size-job.got)/Math.max(job.speed,1))+" left");
+}
+function receive(d){
+  if(typeof d!=="string"){
+    const job=dl;if(!job||job.done)return;
+    job.got+=d.byteLength;job.pending.push(d);job.held+=d.byteLength;tries=0;
+    progress(job);
+    if(job.held>=BLOCK||job.got>=job.item.size){
+      const parts=job.pending, at=job.got;job.pending=[];job.held=0;
+      job.queue=job.queue.then(()=>write(job,parts,at)).catch(()=>{job.done=true;status("Could not save the file. Check free space, then reload and retry.")});
+    }
+    return;
+  }
+  const m=JSON.parse(d);
+  if(m.t==="no"){ // usually: tablet is still loading, or the link was switched off
+    status(m.why);$("retry").hidden=false;
+    if(/not loaded/.test(m.why)&&tries<20){tries++;retryTimer=setTimeout(connectGet,5000)}
+    return}
+  if(m.t!=="list")return;
+  if(dl&&!dl.done){ // reconnected: continue where we stopped
+    status("Continuing download…"+(route?" · "+route:""));dl.last=performance.now();dl.mark=dl.got;findRoute();
+    conn.send(JSON.stringify({t:"get",id:dl.item.id,offset:dl.got,dl:dl.id,device:device(),route}));return;
+  }
+  tries=0;status("Connected. Keep this page open while downloading.");
+  findRoute().then(()=>{if(route&&!dl)status("Connected: "+route+". Keep this page open while downloading.")});
+  const box=$("getList");box.textContent="";
+  for(const item of m.items){
+    const bar=el("progress",{max:item.size||1,value:0,hidden:true});
+    const info=el("div",{className:"mute",textContent:size(item.size)});
+    const b=el("button",{className:"primary",textContent:"Download"});
+    b.onclick=()=>download(item,bar,info);
+    box.append(el("div",{className:"card"},el("strong",{textContent:item.name}),info,el("div",{className:"row"},b),bar));
+  }
+}
+async function download(item,bar,info){
+  if(dl&&!dl.done){alert("Wait for the current download to finish.");return}
+  if(!conn||!conn.open){tries=0;lost("Connection lost.");return}
+  const ext=(item.file.match(/\.[^.]+$/)||[""])[0];
+  const filename=(item.name.replace(/[\\/:*?"<>|]/g," ").trim()||"video")+ext;
+  let writer=null;
+  if(window.showSaveFilePicker){
+    try{writer=await(await showSaveFilePicker({suggestedName:filename})).createWritable()}
+    catch(e){if(e.name==="AbortError")return}
+  }
+  if(!writer&&item.size>1e9&&!confirm("This browser holds the whole video in memory and may fail on large files. Chrome on a computer is safer. Continue?"))return;
+  dl={id:rand(10),item,bar,info,filename,writer,parts:[],pending:[],held:0,got:0,done:false,queue:Promise.resolve(),last:performance.now(),mark:0,speed:0};
+  bar.hidden=false;await findRoute();status("Downloading…"+(route?" · "+route:""));
+  conn.send(JSON.stringify({t:"get",id:item.id,offset:0,dl:dl.id,device:device(),route}));
+  if(!item.size)finish(dl);
+}
+async function write(job,parts,at){
+  const blob=new Blob(parts);
+  if(job.writer)await job.writer.write(blob);else job.parts.push(blob);
+  if(conn&&conn.open)conn.send(JSON.stringify({t:"ack",n:at}));
+  if(at>=job.item.size)await finish(job);
+}
+async function finish(job){
+  if(job.writer)await job.writer.close();
+  else{
+    const a=el("a",{href:URL.createObjectURL(new Blob(job.parts)),download:job.filename,textContent:"Save "+job.filename,className:"btn primary"});
+    job.info.after(el("div",{className:"row"},a));a.click();job.parts=[];
+  }
+  job.done=true;status("✅ Download complete.");
+}
+$("retry").onclick=()=>{tries=0;connectGet()};
+
+/* ---------- Install ---------- */
+let installEvent;
+addEventListener("beforeinstallprompt",e=>{e.preventDefault();installEvent=e;$("install").hidden=false});
+addEventListener("appinstalled",()=>{$("install").hidden=true});
+$("install").onclick=async()=>{if(!installEvent)return;installEvent.prompt();await installEvent.userChoice;installEvent=null;$("install").hidden=true};
+if("serviceWorker" in navigator)navigator.serviceWorker.register("sw.js").catch(()=>{});
+
+/* ---------- Start ---------- */
+$("goShare").onclick=startHost;
+$("goGet").onclick=()=>startGet($("codeIn").value);
+addEventListener("hashchange",()=>location.reload());
+if(typeof Peer==="undefined"){$("home").prepend(el("div",{className:"card",textContent:"Could not load. Check your internet and reload."}))}
+else if(location.hash.length>1)startGet(location.hash.slice(1));
+</script>
+</body>
+</html>

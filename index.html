@@ -63,12 +63,22 @@ progress{width:100%;height:14px;margin-top:8px}
       <select id="days" style="width:auto"><option value="7">7 days</option><option value="30" selected>30 days</option><option value="0">No expiry</option></select>
     </div>
   </div>
+  <div class="card" id="pickBar" hidden>
+    <label class="pick"><input type="checkbox" id="pickAll"><strong>Select all videos</strong></label>
+    <div class="mute" id="pickInfo"></div>
+    <div class="row"><button class="primary" id="pickShare">Share link for ticked videos</button></div>
+    <div class="mute">Tick two or three, or all, then tap the button. You get one link that holds only those videos.</div>
+  </div>
   <div id="list"></div>
+  <div class="card" id="bundleCard" hidden><strong>Links for ticked videos</strong><div id="bundleList"></div></div>
   <div class="card" id="masterCard" hidden>
     <strong>All videos (keep this one private)</strong>
     <div class="code" id="masterCode"></div>
     <div class="row"><button id="masterShare">Share link</button><button id="masterNew">New code</button></div>
   </div>
+  <div class="card" id="clearCard"><strong>Start fresh</strong>
+    <div class="mute">Deletes the video list, all links and share details, then exits. Links you already sent stop working.</div>
+    <div class="row"><button id="exitClear">Exit and clear everything</button></div></div>
   <div class="card" id="logCard" hidden><strong>Share details</strong><div id="log" class="mute"></div><div class="row"><button id="logClear">Clear details</button></div></div>
 </section>
 
@@ -171,12 +181,13 @@ const load=()=>{try{return JSON.parse(localStorage.getItem("vshare5"))||{}}catch
 const store=load();
 store.station=store.station||rand(8);
 store.master=store.master||rand(8);
-store.videos=store.videos||{};
+store.videos=store.videos||{};store.bundles=store.bundles||{};
 store.history=store.history||[];
 for(const r of store.history)if(r.status==="sending")r.status="stopped";
 for(const v of Object.values(store.videos)){v.people=v.people||[];for(const p of v.people)if(p.status==="sending")p.status="stopped"}
 store.token=store.token||rand(16); // lets this tablet take back its own address at once
-const save=()=>{try{localStorage.setItem("vshare5",JSON.stringify(store))}catch(e){}};
+let wiped=false, leaving=false;
+const save=()=>{if(wiped)return;try{localStorage.setItem("vshare5",JSON.stringify(store))}catch(e){}};
 save();
 const size=b=>b>=1e9?(b/1e9).toFixed(2)+" GB":(b/1e6).toFixed(1)+" MB";
 function el(tag,props,...kids){const e=Object.assign(document.createElement(tag),props);e.append(...kids);return e}
@@ -244,6 +255,8 @@ async function check(){
 
 const live=v=>v&&v.on&&(!v.expires||Date.now()<v.expires);
 function allowed(code){
+  const bd=store.bundles&&store.bundles[code];
+  if(bd)return bd.on&&(!bd.expires||Date.now()<bd.expires)?bd.keys.filter(k=>live(store.videos[k])):[];
   if(code===store.master)return [...files.keys()].filter(k=>live(store.videos[k]));
   return Object.keys(store.videos).filter(k=>{const v=store.videos[k];return live(v)&&(v.code===code||v.people.some(p=>p.code===code))});
 }
@@ -281,7 +294,7 @@ function record(job,m){
   const id=String(m.dl||"").slice(0,20)||rand(10), v=store.videos[job.key], p=findPerson(job.key,job.code);
   let r=store.history.find(x=>x.id===id&&x.key===job.key);
   if(!r){
-    r={id,key:job.key,at:Date.now(),video:v.name,who:p?p.name:job.code===store.master?"All videos link":"Group link",size:files.get(job.key).size,pct:0,ms:0};
+    r={id,key:job.key,at:Date.now(),video:v.name,who:p?p.name:job.code===store.master?"All videos link":(store.bundles&&store.bundles[job.code])?store.bundles[job.code].name+" (ticked videos)":"Group link",size:files.get(job.key).size,pct:0,ms:0};
     store.history.unshift(r);store.history.length=Math.min(store.history.length,300);
   }
   r.status="sending";r.device=String(m.device||r.device||"").slice(0,40);r.route=String(m.route||r.route||"").slice(0,20);
@@ -401,7 +414,10 @@ function render(){
     const state=!f?"⚠️ Select this file again with Add videos":expired?"Expired":!v.on?"Link switched off":"Ready";
     const until=v.expires?"Expires "+day(v.expires):"No expiry";
     const btn=(t,fn)=>el("button",{textContent:t,onclick:fn});
+    const cb=el("input",{type:"checkbox",checked:picked.has(key),disabled:!f});
+    cb.onchange=()=>{if(cb.checked)picked.add(key);else picked.delete(key);updPick()};
     box.append(el("div",{className:"card"},
+      el("label",{className:"pick"},cb,el("span",{textContent:f?"Select":"Select (add this file again first)"})),
       name,
       el("div",{className:"mute",textContent:key.slice(0,key.lastIndexOf("|"))+" · "+size(Number(key.slice(key.lastIndexOf("|")+1)))}),
       el("div",{className:"mute",textContent:state+" · "+until}),
@@ -411,12 +427,55 @@ function render(){
         btn("Group link",()=>shareLink(v.name,v.code)),
         btn(v.on?"Switch off":"Switch on",()=>{v.on=!v.on;save();render()}),
         btn("Renew",()=>{const d=Number($("days").value);v.expires=d?Date.now()+d*864e5:0;save();render()}),
-        btn("Remove",()=>{if(confirm("Remove "+v.name+" from the list? The file stays on your tablet.")){delete store.videos[key];files.delete(key);save();render()}})
+        btn("Remove",()=>{if(confirm("Remove "+v.name+" from the list? The file stays on your tablet.")){delete store.videos[key];files.delete(key);picked.delete(key);save();render()}})
       ),
       peopleBox(v)));
   }
   $("masterCard").hidden=!Object.keys(store.videos).length;
   $("masterCode").textContent=store.station+"-"+store.master;
+  renderBundles();updPick();
+}
+const picked=new Set();
+function updPick(){
+  const ready=Object.keys(store.videos).filter(k=>files.has(k));
+  for(const k of [...picked])if(!files.has(k))picked.delete(k);
+  const n=picked.size, a=$("pickAll");
+  $("pickBar").hidden=!Object.keys(store.videos).length;
+  a.checked=ready.length>0&&n===ready.length;a.indeterminate=n>0&&n<ready.length;a.disabled=!ready.length;
+  $("pickInfo").textContent=n+" of "+ready.length+" ready videos ticked";
+  $("pickShare").disabled=!n;
+}
+$("pickAll").onchange=()=>{
+  const on=$("pickAll").checked;
+  for(const k of Object.keys(store.videos))if(files.has(k)){if(on)picked.add(k);else picked.delete(k)}
+  render();
+};
+$("pickShare").onclick=()=>{
+  const keys=[...picked].filter(k=>store.videos[k]&&files.has(k));
+  if(!keys.length){alert("Tick at least one video first.");return}
+  const name=prompt("Name for this link, for example the family name:",keys.length+" videos");
+  if(name===null)return;
+  const days=Number($("days").value), c=rand(8);
+  store.bundles[c]={name:name.trim()||keys.length+" videos",keys,on:true,expires:days?Date.now()+days*864e5:0};
+  save();render();shareLink(store.bundles[c].name,c);
+};
+function renderBundles(){
+  const box=$("bundleList");box.textContent="";
+  const list=Object.entries(store.bundles);
+  $("bundleCard").hidden=!list.length;
+  for(const [c,b] of list){
+    const names=b.keys.map(k=>store.videos[k]&&store.videos[k].name).filter(Boolean);
+    const expired=b.expires&&Date.now()>=b.expires;
+    box.append(el("div",{className:"card"},
+      el("strong",{textContent:b.name}),
+      el("div",{className:"mute",textContent:names.length+" videos: "+names.join(", ")}),
+      el("div",{className:"mute",textContent:(expired?"Expired":!b.on?"Link switched off":"Ready")+" · "+(b.expires?"Expires "+day(b.expires):"No expiry")}),
+      el("div",{className:"code",textContent:store.station+"-"+c}),
+      el("div",{className:"row"},
+        el("button",{className:"primary",textContent:"Share link",onclick:()=>shareLink(b.name,c)}),
+        el("button",{textContent:b.on?"Switch off":"Switch on",onclick:()=>{b.on=!b.on;save();render()}}),
+        el("button",{textContent:"Remove",onclick:()=>{if(confirm("Remove this link? It will stop working.")){delete store.bundles[c];save();render()}}}))));
+  }
 }
 renderLog();
 $("logClear").onclick=()=>{if(confirm("Clear all share details?")){store.history=store.history.filter(r=>r.status==="sending");save();renderLog()}};
@@ -424,7 +483,7 @@ $("newStation").onclick=()=>{if(!confirm("Get a new code? Links already sent wil
 $("files").onchange=e=>{addFiles(e.target.files);e.target.value=""};
 $("masterShare").onclick=()=>shareLink("All videos",store.master);
 $("masterNew").onclick=()=>{store.master=rand(8);save();render()};
-window.addEventListener("beforeunload",e=>{if(files.size)e.preventDefault()});
+window.addEventListener("beforeunload",e=>{if(files.size&&!leaving)e.preventDefault()});
 
 /* ---------- Receiver ---------- */
 let peer, conn, station, code, dl=null, timer, retryTimer, tries=0, route="";
@@ -611,14 +670,23 @@ $("retry").onclick=()=>{tries=0;connectGet()};
 $("exitBtn").onclick=()=>{
   const working=busy>0||(typeof dl!=="undefined"&&dl&&!dl.done)||(typeof queue!=="undefined"&&queue);
   const sharing=!$("share").hidden;
-  const msg=working?"A download is in progress and will stop. Exit anyway?":sharing?"Exit Video Share? Sharing stops until you open it again, tap Share videos and add your videos again.":"Exit Video Share?";
+  const msg=working?"A download is in progress and will stop. Exit anyway?":sharing?"Exit Video Share? Sharing stops until you open it again, tap Share videos and add your videos again. Your video list and links are kept.":"Exit Video Share?";
   if(!confirm(msg))return;
+  leaving=true;
   try{if(typeof queue!=="undefined"&&queue)queue.stop=true}catch(e){}
   try{window.close()}catch(e){}
   // If the browser would not close the window, reload a clean "closed" page: this ends every connection.
   setTimeout(()=>location.replace(location.pathname+"?closed=1"),150);
 };
 $("reopen").onclick=()=>location.replace(location.pathname);
+$("exitClear").onclick=()=>{
+  if(!confirm("Delete your video list, all links and share details, then exit?\n\nEvery link you already sent will stop working. This cannot be undone."))return;
+  wiped=true;leaving=true;
+  try{localStorage.removeItem("vshare5")}catch(e){}
+  try{sessionStorage.clear()}catch(e){}
+  try{window.close()}catch(e){}
+  setTimeout(()=>location.replace(location.pathname+"?closed=1"),150);
+};
 
 /* ---------- Install ---------- */
 let installEvent;

@@ -22,6 +22,7 @@ input[type=text],select{font:inherit;width:100%;padding:10px;border:1px solid va
 .mute{color:var(--mute);font-size:14px;overflow-wrap:anywhere}
 .code{font:600 17px ui-monospace,monospace;letter-spacing:1px}
 progress{width:100%;height:14px;margin-top:8px}
+.pick{display:flex;gap:10px;align-items:center;font-size:1.05em;cursor:pointer}.pick input{width:22px;height:22px;flex:none}
 .person{border-top:1px solid var(--line);margin-top:10px;padding-top:8px}
 .person button{padding:6px 10px;font-size:14px}
 .rec{border-top:1px solid var(--line);margin-top:8px;padding-top:8px}
@@ -31,8 +32,14 @@ progress{width:100%;height:14px;margin-top:8px}
 </head>
 <body>
 <main>
-<h1>Video Share <span class="mute">v6</span></h1>
+<div class="row" style="justify-content:space-between;flex-wrap:nowrap;margin:0 0 4px"><h1 style="margin:0">Video Share <span class="mute">v8</span></h1><button id="exitBtn">Exit</button></div>
 <div class="row" style="margin-bottom:12px"><button class="primary" id="install" hidden>Install app</button></div>
+
+<section id="closed" hidden>
+  <div class="card"><strong>Video Share is closed.</strong>
+  <p class="mute">Sharing and downloads have stopped. You can close this tab or app now.</p>
+  <div class="row"><button class="primary" id="reopen">Open again</button></div></div>
+</section>
 
 <section id="home">
   <div class="card">
@@ -67,6 +74,12 @@ progress{width:100%;height:14px;margin-top:8px}
 
 <section id="get" hidden>
   <div class="card"><div id="getStatus">Connecting…</div><div class="row"><button id="retry" hidden>Try again</button></div></div>
+  <div class="card" id="bulk" hidden>
+    <label class="pick"><input type="checkbox" id="selAll"><strong>Select all</strong></label>
+    <div class="mute" id="selInfo"></div>
+    <div class="row"><button class="primary" id="dlSel">Download selected</button><button id="dlStop" hidden>Stop after this one</button></div>
+    <div class="mute" id="qInfo"></div>
+  </div>
   <div id="getList"></div>
 </section>
 </main>
@@ -167,7 +180,7 @@ const save=()=>{try{localStorage.setItem("vshare5",JSON.stringify(store))}catch(
 save();
 const size=b=>b>=1e9?(b/1e9).toFixed(2)+" GB":(b/1e6).toFixed(1)+" MB";
 function el(tag,props,...kids){const e=Object.assign(document.createElement(tag),props);e.append(...kids);return e}
-function show(id){for(const s of ["home","share","get"])$(s).hidden=s!==id}
+function show(id){for(const s of ["home","share","get","closed"])$(s).hidden=s!==id}
 const linkFor=code=>location.origin+location.pathname+"#"+store.station+"-"+code;
 
 /* ---------- Sender ---------- */
@@ -415,6 +428,8 @@ window.addEventListener("beforeunload",e=>{if(files.size)e.preventDefault()});
 
 /* ---------- Receiver ---------- */
 let peer, conn, station, code, dl=null, timer, retryTimer, tries=0, route="";
+const rows=new Map(), doneIds=new Set();
+let queue=null;
 
 function device(){
   const u=navigator.userAgent;
@@ -494,30 +509,87 @@ function receive(d){
   }
   tries=0;status("Connected. Keep this page open while downloading.");
   findRoute().then(()=>{if(route&&!dl)status("Connected: "+route+". Keep this page open while downloading.")});
-  const box=$("getList");box.textContent="";
+  const box=$("getList");box.textContent="";rows.clear();
+  $("bulk").hidden=m.items.length<2;
   for(const item of m.items){
     const bar=el("progress",{max:item.size||1,value:0,hidden:true});
-    const info=el("div",{className:"mute",textContent:size(item.size)});
+    const info=el("div",{className:"mute",textContent:doneIds.has(item.id)?"✅ Downloaded · "+size(item.size):size(item.size)});
     const b=el("button",{className:"primary",textContent:"Download"});
     b.onclick=()=>download(item,bar,info);
-    box.append(el("div",{className:"card"},el("strong",{textContent:item.name}),info,el("div",{className:"row"},b),bar));
+    const cb=el("input",{type:"checkbox"});cb.onchange=updSel;
+    if(queue){cb.disabled=true;b.disabled=true}
+    rows.set(item.id,{item,bar,info,b,cb});
+    box.append(el("div",{className:"card"},el("label",{className:"pick"},cb,el("strong",{textContent:item.name})),info,el("div",{className:"row"},b),bar));
   }
+  updSel();
 }
-async function download(item,bar,info){
+function updSel(){
+  const all=[...rows.values()], on=all.filter(r=>r.cb.checked), a=$("selAll");
+  a.checked=all.length>0&&on.length===all.length;a.indeterminate=on.length>0&&on.length<all.length;
+  $("selInfo").textContent=on.length+" of "+all.length+" selected"+(on.length?" · "+size(on.reduce((t,r)=>t+r.item.size,0)):"");
+  $("dlSel").disabled=!!queue||!on.length;
+}
+$("selAll").onchange=()=>{for(const r of rows.values())r.cb.checked=$("selAll").checked;updSel()};
+function setBusy(on){
+  for(const r of rows.values()){r.cb.disabled=on;r.b.disabled=on}
+  $("selAll").disabled=on;$("dlStop").hidden=!on;$("dlStop").textContent="Stop after this one";
+}
+async function runQueue(){
+  if(queue)return;
   if(dl&&!dl.done){alert("Wait for the current download to finish.");return}
-  if(!conn||!conn.open){tries=0;lost("Connection lost.");return}
-  const ext=(item.file.match(/\.[^.]+$/)||[""])[0];
-  const filename=(item.name.replace(/[\\/:*?"<>|]/g," ").trim()||"video")+ext;
-  let writer=null;
-  if(window.showSaveFilePicker){
-    try{writer=await(await showSaveFilePicker({suggestedName:filename})).createWritable()}
-    catch(e){if(e.name==="AbortError")return}
+  const list=[...rows.values()].filter(r=>r.cb.checked).map(r=>r.item);
+  if(!list.length){alert("Tick at least one video first.");return}
+  if(list.some(i=>i.size>1e9)&&!confirm("Some videos are over 1 GB. This browser holds each video in memory while saving it, so large ones may fail. Chrome on a computer is safer. Continue?"))return;
+  const q=queue={stop:false}, used=new Set(), failed=[];let n=0, ok=0;
+  setBusy(true);updSel();
+  for(const item of list){
+    if(q.stop)break;
+    n++;$("qInfo").textContent="Video "+n+" of "+list.length+": "+item.name;
+    const row=rows.get(item.id);
+    let waited=0;while((!conn||!conn.open)&&waited<90000){await sleep(1000);waited+=1000}
+    if(!row||!conn||!conn.open){failed.push(item.name);continue}
+    const job=await download(item,row.bar,row.info,{used});
+    if(!job){failed.push(item.name);continue}
+    let last=-1,at=Date.now();
+    while(!job.done){
+      await sleep(500);
+      if(job.got!==last){last=job.got;at=Date.now()}
+      else if(Date.now()-at>240000)break;
+    }
+    const r2=rows.get(item.id)||row;
+    if(job.ok){ok++;doneIds.add(item.id);r2.info.textContent="✅ Downloaded · "+size(item.size)}
+    else{
+      failed.push(item.name);
+      if(!job.done){job.done=true;try{if(job.writer)await job.writer.close()}catch(e){}}
+      r2.info.textContent="⚠️ Did not finish. Tap Download to try again."
+    }
   }
-  if(!writer&&item.size>1e9&&!confirm("This browser holds the whole video in memory and may fail on large files. Chrome on a computer is safer. Continue?"))return;
-  dl={id:rand(10),item,bar,info,filename,writer,parts:[],pending:[],held:0,got:0,done:false,queue:Promise.resolve(),last:performance.now(),mark:0,speed:0};
+  queue=null;setBusy(false);updSel();
+  $("qInfo").textContent=(q.stop&&n<list.length?"Stopped. ":"")+ok+" of "+list.length+" downloaded."+(failed.length?" Not finished: "+failed.join(", ")+". Tap Download on those to try again.":"")+(ok?" Check your Downloads folder.":"");
+  status(failed.length?"Some videos did not finish.":q.stop?"Stopped.":"✅ All selected videos downloaded.");
+}
+$("dlSel").onclick=runQueue;
+$("dlStop").onclick=()=>{if(queue){queue.stop=true;$("dlStop").textContent="Stopping after this video…"}};
+async function download(item,bar,info,opts){
+  opts=opts||{};
+  if(dl&&!dl.done){alert("Wait for the current download to finish.");return null}
+  if(!conn||!conn.open){tries=0;lost("Connection lost.");return null}
+  const ext=(item.file.match(/\.[^.]+$/)||[""])[0];
+  const stem=item.name.replace(/[\\/:*?"<>|]/g," ").trim()||"video";
+  let filename=stem+ext;
+  if(opts.used){let i=2;while(opts.used.has(filename.toLowerCase()))filename=stem+" ("+(i++)+")"+ext;opts.used.add(filename.toLowerCase())}
+  let writer=null;
+  if(!opts.used&&window.showSaveFilePicker){
+    try{writer=await(await showSaveFilePicker({suggestedName:filename})).createWritable()}
+    catch(e){if(e.name==="AbortError")return null}
+  }
+  if(!writer&&!opts.used&&item.size>1e9&&!confirm("This browser holds the whole video in memory and may fail on large files. Chrome on a computer is safer. Continue?"))return null;
+  dl={id:rand(10),item,bar,info,filename,writer,parts:[],pending:[],held:0,got:0,done:false,ok:false,queue:Promise.resolve(),last:performance.now(),mark:0,speed:0};
+  const job=dl;
   bar.hidden=false;await findRoute();status("Downloading…"+(route?" · "+route:""));
-  conn.send(JSON.stringify({t:"get",id:item.id,offset:0,dl:dl.id,device:device(),route}));
-  if(!item.size)finish(dl);
+  conn.send(JSON.stringify({t:"get",id:item.id,offset:0,dl:job.id,device:device(),route}));
+  if(!item.size)finish(job);
+  return job;
 }
 async function write(job,parts,at){
   const blob=new Blob(parts);
@@ -531,9 +603,22 @@ async function finish(job){
     const a=el("a",{href:URL.createObjectURL(new Blob(job.parts)),download:job.filename,textContent:"Save "+job.filename,className:"btn primary"});
     job.info.after(el("div",{className:"row"},a));a.click();job.parts=[];
   }
-  job.done=true;status("✅ Download complete.");
+  job.ok=true;job.done=true;status("✅ Download complete.");
 }
 $("retry").onclick=()=>{tries=0;connectGet()};
+
+/* ---------- Exit ---------- */
+$("exitBtn").onclick=()=>{
+  const working=busy>0||(typeof dl!=="undefined"&&dl&&!dl.done)||(typeof queue!=="undefined"&&queue);
+  const sharing=!$("share").hidden;
+  const msg=working?"A download is in progress and will stop. Exit anyway?":sharing?"Exit Video Share? Sharing stops until you open it again, tap Share videos and add your videos again.":"Exit Video Share?";
+  if(!confirm(msg))return;
+  try{if(typeof queue!=="undefined"&&queue)queue.stop=true}catch(e){}
+  try{window.close()}catch(e){}
+  // If the browser would not close the window, reload a clean "closed" page: this ends every connection.
+  setTimeout(()=>location.replace(location.pathname+"?closed=1"),150);
+};
+$("reopen").onclick=()=>location.replace(location.pathname);
 
 /* ---------- Install ---------- */
 let installEvent;
@@ -546,7 +631,8 @@ if("serviceWorker" in navigator)navigator.serviceWorker.register("sw.js").catch(
 $("goShare").onclick=startHost;
 $("goGet").onclick=()=>startGet($("codeIn").value);
 addEventListener("hashchange",()=>location.reload());
-if(typeof Peer==="undefined"){$("home").prepend(el("div",{className:"card",textContent:"Could not load. Check your internet and reload."}))}
+if(/[?&]closed=1/.test(location.search)){show("closed");$("exitBtn").hidden=true;$("install").hidden=true}
+else if(typeof Peer==="undefined"){$("home").prepend(el("div",{className:"card",textContent:"Could not load. Check your internet and reload."}))}
 else if(location.hash.length>1)startGet(location.hash.slice(1));
 </script>
 </body>
